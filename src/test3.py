@@ -30,14 +30,27 @@ for batch in xdataloader:
 	#print('TYPE:',model.named_parameters())
 	count = 0
 	for name,value in model.named_parameters():
-		print('NAME:',name,' MINIMUM:',value.grad().min(),' MAXIMUM:',value.grad().max(),' MEAN:',value.grad().mean())
-		print('VALUE',value)
+		#print('NAME:',name,' MINIMUM:',value.grad().min(),' MAXIMUM:',value.grad().max(),' MEAN:',value.grad().mean())
+		#print('VALUE',value)
+		print(name)
 		count += 1
 		#break 
 	print(count)
 	break
-	
 
+import argparse
+def parse_args():
+	parser = argparse.ArgumentParser(
+		description="Train the 100-position ActivityNet TAL model"
+		)
+
+	parser.add_argument("--pinmemory", action="store_true")
+	parser.add_argument("--epochs", type=int, default=50)
+	
+	
+args = parse_args()	
+print(args.epochs,type(args.epochs))
+	
 
 
 

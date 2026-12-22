@@ -20,9 +20,9 @@ EPOCHES = 150
 BATCH_SIZE = 16
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 1e-4
-NUM_WORKERS = 0
+NUM_WORKERS = 2
 SEED = 7
-CONFIDENCE_POS_WEIGHT = 10.0
+CONFIDENCE_POS_WEIGHT = 50.0
 OFFSET_LOSS_WEIGHT = 1.0
 GRAD_CLIP = 5.0
 MAX_OFFSET_DISTANCE = 0.95
@@ -208,6 +208,37 @@ def move_batch(batch, device):
 	return moved
 
 
+def gradient_group_norms(model):
+	"""Return one global gradient L2 norm per major model component."""
+	groups = {
+		"bilstm": [],
+		"transformer": [],
+		"fusion_classifier": [],
+		"offset_refiner": [],
+	}
+	for name, parameter in model.named_parameters():
+		if parameter.grad is None:
+			continue
+		if name.startswith(("bilstm.", "lstm_input_norm.", "lstm_output_norm.")):
+			groups["bilstm"].append(parameter.grad.detach())
+		elif name.startswith(("transformer_", "transformer_blocks.")):
+			groups["transformer"].append(parameter.grad.detach())
+		elif name.startswith(("fusion_norm.", "temporal_fusion.", "boundary_classifier.")):
+			groups["fusion_classifier"].append(parameter.grad.detach())
+		elif name.startswith("offset_refiner."):
+			groups["offset_refiner"].append(parameter.grad.detach())
+
+	result = {}
+	for group_name, gradients in groups.items():
+		if gradients:
+			result[group_name] = torch.sqrt(
+				sum(torch.sum(gradient.float() ** 2) for gradient in gradients)
+			).item()
+		else:
+			result[group_name] = 0.0
+	return result
+
+
 def run_epoch(
 	model,
 	loader,
@@ -222,11 +253,24 @@ def run_epoch(
 	metric_keys = (
 		"total", "confidence", "offset", "start_confidence",
 		"end_confidence", "start_offset", "end_offset",
-		)
+	)
 	totals = {key: 0.0 for key in metric_keys}
 	sample_count = 0
 	start_offset_count = 0.0
 	end_offset_count = 0.0
+
+	# Probability statistics are accumulated over all temporal positions.
+	probability_sums = {
+		"start_pos": 0.0, "start_neg": 0.0,
+		"end_pos": 0.0, "end_neg": 0.0,
+		"start_max": 0.0, "end_max": 0.0,
+	}
+	probability_counts = {key: 0 for key in ("start_pos", "start_neg", "end_pos", "end_neg")}
+	gradient_sums = {
+		"bilstm": 0.0, "transformer": 0.0,
+		"fusion_classifier": 0.0, "offset_refiner": 0.0,
+	}
+	gradient_batches = 0
 
 	for batch in loader:
 		batch = move_batch(batch, device)
@@ -241,9 +285,31 @@ def run_epoch(
 
 			if training:
 				losses["total"].backward()
+				# Measure component gradients before clipping, once per batch.
+				batch_gradients = gradient_group_norms(model)
+				for key, value in batch_gradients.items():
+					gradient_sums[key] += value
+				gradient_batches += 1
 				if GRAD_CLIP > 0:
 					nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
 				optimizer.step()
+
+		# Track probability at GT boundary positions separately from background.
+		with torch.no_grad():
+			for label, logits, target in (
+				("start", predictions["start_logits"], batch["start_target"]),
+				("end", predictions["end_logits"], batch["end_target"]),
+			):
+				probabilities = torch.sigmoid(logits.detach())
+				positive_mask = target > 0.5
+				negative_mask = ~positive_mask
+				for suffix, mask in (("pos", positive_mask), ("neg", negative_mask)):
+					key = f"{label}_{suffix}"
+					count = int(mask.sum().item())
+					if count:
+						probability_sums[key] += probabilities[mask].sum().item()
+						probability_counts[key] += count
+				probability_sums[f"{label}_max"] += probabilities.max(dim=1).values.sum().item()
 
 		batch_size = features.size(0)
 		sample_count += batch_size
@@ -258,6 +324,13 @@ def run_epoch(
 	metrics = {key: value / sample_count for key, value in totals.items()}
 	metrics["start_offset_count"] = start_offset_count
 	metrics["end_offset_count"] = end_offset_count
+	for key in ("start_pos", "start_neg", "end_pos", "end_neg"):
+		count = probability_counts[key]
+		metrics[f"{key}_prob"] = probability_sums[key] / count if count else float("nan")
+	metrics["start_max_prob"] = probability_sums["start_max"] / sample_count
+	metrics["end_max_prob"] = probability_sums["end_max"] / sample_count
+	for key, value in gradient_sums.items():
+		metrics[f"grad_{key}"] = value / gradient_batches if gradient_batches else float("nan")
 	return metrics
 
 
@@ -271,7 +344,7 @@ def save_checkpoint(
 		"epoch": epoch,
 		"model_state_dict": model.state_dict(),
 		"optimizer_state_dict": optimizer.state_dict(),
-		"scheduler_state_dict": scheduler.state_dict(),
+		#"scheduler_state_dict": scheduler.state_dict(),
 		"best_val_loss": best_val_loss,
 		"args": vars(args),
 		},
@@ -288,8 +361,8 @@ def load_checkpoint(path, model, optimizer, scheduler, device):
 	model.load_state_dict(state["model_state_dict"])
 	if "optimizer_state_dict" in state:
 		optimizer.load_state_dict(state["optimizer_state_dict"])
-	if "scheduler_state_dict" in state:
-		scheduler.load_state_dict(state["scheduler_state_dict"])
+	#if "scheduler_state_dict" in state:
+		#scheduler.load_state_dict(state["scheduler_state_dict"])
 
 	next_epoch = int(state.get("epoch", 0)) + 1
 	best = float(state.get("best_val_loss", float("inf")))
@@ -325,15 +398,17 @@ def main():
 		"batch_size": BATCH_SIZE,
 		"collate_fn": tal_collate_fn,
 		"pin_memory": device.type == "cuda" and args.pin_memory,
+		"num_workers" : NUM_WORKERS 
 		}
-	
+	if NUM_WORKERS > 0:
+		loader_options['persistent_workers'] = True
 	train_loader = DataLoader(train_data, shuffle=True, drop_last=False, **loader_options)
 	val_loader = DataLoader(val_data, shuffle=False, drop_last=False, **loader_options)
 	
 	model = TemporalBoundaryModel().to(device)
 	criterion = BoundaryTALLoss().to(device)
 	optimizer = torch.optim.AdamW(model.parameters(),lr=LEARNING_RATE,weight_decay=WEIGHT_DECAY)
-    
+	"""
 	scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
 		optimizer,
 		mode="min",
@@ -341,7 +416,7 @@ def main():
 		patience=args.scheduler_patience,
 		min_lr=1e-7,
 		)
-
+	"""
 	output_dir = PARENT_DIR / OUTPUT_DIR 
 	output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -350,7 +425,7 @@ def main():
 	result_path = output_dir / 'last.pth'
 	if result_path.is_file():
 		start_epoch, best_val_loss = load_checkpoint(
-			result_path, model, optimizer, scheduler, device
+			result_path, model, optimizer, None, device
 		)
 
 	trainable_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -378,34 +453,40 @@ def main():
 			offset_mode=args.val_offset_mode,
 			)
 
-		scheduler.step(val_metrics["total"])
+		#scheduler.step(val_metrics["total"])
 		learning_rate = optimizer.param_groups[0]["lr"]
 
 		print(
-			f"\nEpoch {epoch:03d}/{EPOCHES:03d} | "
-			f"lr={learning_rate:.2e} | train_offset_mode={offset_mode} "
-			f"| val_offset_mode={args.val_offset_mode}\n"
-			f"  Train: total={train_metrics['total']:.5f} "
-			f"boundary={train_metrics['confidence']:.5f} "
-			f"offset={train_metrics['offset']:.5f}\n"
-			f"  Valid: total={val_metrics['total']:.5f} "
-			f"boundary={val_metrics['confidence']:.5f} "
-			f"offset={val_metrics['offset']:.5f}\n"
-			f"  Offset matches: train start={train_metrics['start_offset_count']:.0f}, "
+			f"\nEpoch {epoch:03d}/{EPOCHES:03d} | lr={learning_rate:.2e} "
+			f"| train={train_metrics['total']:.4f} "
+			f"(boundary={train_metrics['confidence']:.4f}, offset={train_metrics['offset']:.4f}) "
+			f"| val={val_metrics['total']:.4f} "
+			f"(boundary={val_metrics['confidence']:.4f}, offset={val_metrics['offset']:.4f})\n"
+			f"  Train P(start/end): pos={train_metrics['start_pos_prob']:.3f}/{train_metrics['end_pos_prob']:.3f}, "
+			f"neg={train_metrics['start_neg_prob']:.4f}/{train_metrics['end_neg_prob']:.4f}, "
+			f"max={train_metrics['start_max_prob']:.3f}/{train_metrics['end_max_prob']:.3f}\n"
+			f"  Valid P(start/end): pos={val_metrics['start_pos_prob']:.3f}/{val_metrics['end_pos_prob']:.3f}, "
+			f"neg={val_metrics['start_neg_prob']:.4f}/{val_metrics['end_neg_prob']:.4f}, "
+			f"max={val_metrics['start_max_prob']:.3f}/{val_metrics['end_max_prob']:.3f}\n"
+			f"  Grad norms (train): LSTM={train_metrics['grad_bilstm']:.2e}, "
+			f"Transformer={train_metrics['grad_transformer']:.2e}, "
+			f"Fusion={train_metrics['grad_fusion_classifier']:.2e}, "
+			f"Offset={train_metrics['grad_offset_refiner']:.2e}\n"
+			f"  Offset matches: start={train_metrics['start_offset_count']:.0f}, "
 			f"end={train_metrics['end_offset_count']:.0f}"
-			)
+		)
 
 		if val_metrics["total"] < best_val_loss:
 			best_val_loss = val_metrics["total"]
 			save_checkpoint(
 			output_dir / "best.pth",
-			model, optimizer, scheduler, epoch, best_val_loss, args,
+			model, optimizer, None, epoch, best_val_loss, args,
 			)
 		print(f"  [Best] validation loss={best_val_loss:.6f}")
 
 		save_checkpoint(
 			output_dir / "last.pth",
-			model, optimizer, scheduler, epoch, best_val_loss, args,
+			model, optimizer, None, epoch, best_val_loss, args,
 			)
 
 	print(f"\nFinished. Best validation loss: {best_val_loss:.6f}")
@@ -414,3 +495,4 @@ def main():
 
 if __name__ == "__main__":
 	main()
+

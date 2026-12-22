@@ -7,8 +7,8 @@ class LocalTransformerBlock(nn.Module):
 	def __init__(
 		self,
 		embed_dim=512,
-		num_heads=8,
-		mlp_ratio=4,
+		num_heads=4,
+		mlp_ratio=0.5,
 		dropout=0.1,
 		temporal_length=100,
 		attention_window=19,
@@ -34,7 +34,7 @@ class LocalTransformerBlock(nn.Module):
 		self.dropout1 = nn.Dropout(dropout)
 
 		self.norm2 = nn.LayerNorm(embed_dim)
-		hidden_dim = embed_dim * mlp_ratio
+		hidden_dim = int(embed_dim * mlp_ratio)
 		self.mlp = nn.Sequential(
 			nn.Linear(embed_dim, hidden_dim),
 			nn.GELU(),
@@ -134,18 +134,18 @@ class TemporalBoundaryModel(nn.Module):
 
 	def __init__(
 		self,
-		lstm_hidden_per_direction=256,
-		transformer_layers=3,
-		transformer_heads=8,
+		lstm_hidden_per_direction=16,
+		transformer_layers=1,
+		transformer_heads=4,
 		attention_window=19,
-		dropout=0.1,
-		offset_lstm_hidden=128
+		dropout=0.6,
+		offset_lstm_hidden=64
 	):
 		super().__init__()
 
 		self.input_dim = 400
 		self.temporal_length = 100
-		self.hidden_dim = 512
+		self.hidden_dim = 32
 		self.number_of_boundaries = 100 
 
 		# ---------------------------
@@ -156,7 +156,7 @@ class TemporalBoundaryModel(nn.Module):
 		self.bilstm = nn.LSTM(
 			input_size=self.input_dim,
 			hidden_size=lstm_hidden_per_direction,
-			num_layers=2,
+			num_layers=1,
 			batch_first=True,
 			bidirectional=True,
 			dropout=dropout,
@@ -190,28 +190,51 @@ class TemporalBoundaryModel(nn.Module):
 		)
         
 		self.transformer_output_norm = nn.LayerNorm(self.hidden_dim)
-
+		
+		# ---------------------------
+		# Branch 3: Linear
+		# ---------------------------
+		self.branch3_linear = nn.Sequential(
+			nn.LayerNorm(self.input_dim),
+			nn.Linear(self.input_dim,self.hidden_dim * 2),
+			nn.LayerNorm(self.hidden_dim * 2),
+			nn.Linear(self.hidden_dim * 2, self.hidden_dim),
+			nn.LayerNorm(self.hidden_dim)
+		)
+		self.branch3_dropout = nn.Dropout(dropout)
+		
 		# ---------------------------
 		# Fusion
 		# ---------------------------
-		fused_dim = self.hidden_dim * 2  # 1024
+		fused_dim = self.hidden_dim * 3  # 1024
 		self.fusion_norm = nn.LayerNorm(fused_dim)
 		self.fusion_dropout = nn.Dropout(dropout)
 
 		self.temporal_fusion = nn.Sequential(
-			nn.Conv1d(fused_dim, self.hidden_dim, kernel_size=3, padding=1),
+			nn.Conv1d(fused_dim, fused_dim //2 , kernel_size=3, padding=1),
 			nn.GELU(),
-			nn.BatchNorm1d(self.hidden_dim),
+			nn.BatchNorm1d(fused_dim // 2),
 			nn.Dropout(dropout),
 		)
 		
+				
+		#100,32
 		# Start and end confidence maps over boundary coordinates 0..100.
-		self.boundary_classifier = nn.Conv1d(self.hidden_dim, 2, kernel_size=1)
-		nn.init.constant_(self.boundary_classifier.bias, -2.0)
-
+		self.boundary_classifier = nn.Conv1d(fused_dim //2, 2, kernel_size=5, padding=2)
+		#nn.init.constant_(self.boundary_classifier.bias, -2.0)
+		"""
+		self.boundary_classifier = nn.LSTM(
+			input_size = 32,
+			hidden_size = 1,
+			bidirectional = True,
+			batch_first=True,
+			num_layers = 1,
+		)
+		"""
 		# Local BiLSTM refinement, run on 3 neighbouring temporal positions.
+		self.offset_refiner_norm = nn.LayerNorm(self.input_dim)
 		self.offset_refiner = LocalOffsetBiLSTM(
-			input_dim=self.hidden_dim,
+			input_dim=self.input_dim,
 			hidden_dim=offset_lstm_hidden,
 			dropout=dropout,
 		)
@@ -238,8 +261,8 @@ class TemporalBoundaryModel(nn.Module):
 		lstm_input = self.lstm_input_norm(features) 
 		lstm_output, _ = self.bilstm(lstm_input)  # (B, 100, 512)
 		lstm_output = self.lstm_output_norm(lstm_output)
-		x = torch.mean(lstm_output,dim=(1,2))
-		print(x)
+		#x = torch.mean(lstm_output,dim=(1,2))
+		#print(x)
 		
 		# Branch 2: local Transformer.
 		transformer_output = self.transformer_input_projection(features)
@@ -250,24 +273,31 @@ class TemporalBoundaryModel(nn.Module):
 		for block in self.transformer_blocks:
 			transformer_output = block(transformer_output)
 		transformer_output = self.transformer_output_norm(transformer_output)
-		x = torch.mean(transformer_output,dim=(1,2))
-		print(x)
+				
+		#branch 3: Linear.
+		branch3_output = self.branch3_linear(features)
+		branch3_output = self.branch3_dropout(branch3_output)
+		
 		
 		# Fuse parallel temporal representations.
-		fused = torch.cat([lstm_output, transformer_output], dim=-1)  # (B, 100, 1024)
+		fused = torch.cat([lstm_output, transformer_output, branch3_output], dim=-1)  # (B, 100, 1024)
 		fused = self.fusion_norm(fused)
 		fused = self.fusion_dropout(fused)
 		
 		temporal_features = self.temporal_fusion(fused.transpose(1, 2)).transpose(1, 2)  # (B, 100, 512)
-		x = torch.mean(temporal_features,dim=(1,2))
-		print(x)
+		#x = torch.mean(temporal_features,dim=(1,2))
+		#print(x)
 		# Confidence logits: (B, 100, 2).
-		boundary_logits = self.boundary_classifier(temporal_features.permute(0,2,1)).transpose(1, 2)
 		
+		boundary_logits = self.boundary_classifier(temporal_features.permute(0,2,1)).transpose(1,2)
+		#boundary_logits, _ = self.boundary_classifier(temporal_features) 
+			
 		# Local BiLSTM predicts fractional corrections from the three
 		# neighbouring TEMPORAL feature vectors for each boundary candidate.
 		# For candidate j=13, it receives temporal features [12, 13, 14].
-		start_offsets, end_offsets = self.offset_refiner(temporal_features)
+		refiner_input = self.offset_refiner_norm(features)
+		start_offsets, end_offsets = self.offset_refiner(refiner_input)
+		
 		
 		return {
 			"start_logits": boundary_logits[:, :, 0],  # (B, 100)
@@ -293,4 +323,10 @@ if __name__ == "__main__":
         if parameter.requires_grad
     )
     print(f"Trainable parameters: {total_parameters:,}")
+
+
+
+
+
+
 

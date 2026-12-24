@@ -49,6 +49,9 @@ Where:
 
 ## Model Architecture
 
+### Architecture 
+![Architecture](files/architecture.png)
+
 The current architecture uses three parallel feature-learning branches followed by temporal feature fusion.
 
 ### 1. BiLSTM Branch
